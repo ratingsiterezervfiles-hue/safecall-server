@@ -1,55 +1,74 @@
-import time
+import io
+import speech_recognition as sr
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
+recognizer = sr.Recognizer()
 
-# Храним историю всплесков по device_id: {device_id: [timestamps]}
-recent_spikes = {}
-
-# Порог уровня звука на стороне сервера (подстраивается под реальный уровень INMP441)
-SERVER_AMPLITUDE_THRESHOLD = 1800
-# Сколько превышений порога нужно за WINDOW_SEC секунд для включения тревоги
-SPIKES_REQUIRED = 3
-WINDOW_SEC = 4.0
+# Словарь фраз мошенников (казахский + русский, в нижнем регистре)
+FRAUD_KEYWORDS = [
+    # Казахский язык
+    "құпия код", "құпия сөз", "смс код", "кодты айтыңыз", "код айтыңыз",
+    "эцп", "эцқ", "кілтіңіз", "банк қызметкері", "қауіпсіз шот",
+    "шотты бұғаттау", "ақша аудару", "ақша аударыңыз", "несие рәсімдеу",
+    "жеке дерек", "карта нөмірі", "жсн", "иин", "ұлттық банк",
+    # Русский язык
+    "секретный код", "смс код", "скажите код", "назовите код", "код из смс",
+    "сотрудник банка", "безопасный счет", "безопасный счёт", "переведите деньги",
+    "оформляют кредит", "номер карты", "эцп", "служба безопасности"
+]
 
 
 @app.route("/", methods=["GET"])
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "service": "safecall"}), 200
+    return jsonify({"status": "ok", "mode": "speech-to-text"}), 200
 
 
 @app.route("/check-audio", methods=["POST"])
 def check_audio():
-    data = request.get_json(silent=True) or {}
-    device_id = str(data.get("device_id", "safecall_01"))
+    wav_bytes = request.get_data()
+    if not wav_bytes or len(wav_bytes) < 1000:
+        return jsonify({"alert": False, "reason": "empty_audio"}), 200
+
+    recognized_texts = []
+    matched_words = []
+
     try:
-        amplitude = int(data.get("amplitude", 0))
-    except (TypeError, ValueError):
-        amplitude = 0
+        with sr.AudioFile(io.BytesIO(wav_bytes)) as source:
+            audio_data = recognizer.record(source)
 
-    now = time.time()
-    history = recent_spikes.get(device_id, [])
-    # Оставляем только свежие срабатывания в пределах окна времени
-    history = [t for t in history if now - t <= WINDOW_SEC]
+        # Проверяем распознавание сначала на казахском, затем на русском
+        for lang in ("kk-KZ", "ru-RU"):
+            try:
+                text = recognizer.recognize_google(audio_data, language=lang).lower()
+                if text:
+                    recognized_texts.append(f"[{lang}] {text}")
+                    for kw in FRAUD_KEYWORDS:
+                        if kw in text and kw not in matched_words:
+                            matched_words.append(kw)
+            except sr.UnknownValueError:
+                # Речь не распознана (просто шум/стук) -> игнорируем
+                pass
+            except sr.RequestError as e:
+                print(f"[STT_ERROR] {lang}: {e}", flush=True)
 
-    if amplitude >= SERVER_AMPLITUDE_THRESHOLD:
-        history.append(now)
+    except Exception as e:
+        print(f"[WAV_ERROR] {e}", flush=True)
+        return jsonify({"alert": False, "error": str(e)}), 200
 
-    recent_spikes[device_id] = history
-    alert = len(history) >= SPIKES_REQUIRED
+    alert = len(matched_words) > 0
+    full_transcript = " | ".join(recognized_texts)
 
     if alert:
-        print(f"[ALERT] device={device_id} amplitude={amplitude} spikes={len(history)}", flush=True)
-        # Сбрасываем счётчик после выдачи тревоги, чтобы не спамить подряд
-        recent_spikes[device_id] = []
+        print(f"[FRAUD DETECTED] Text: {full_transcript} | Matched: {matched_words}", flush=True)
     else:
-        print(f"[OK] device={device_id} amplitude={amplitude} spikes={len(history)}", flush=True)
+        print(f"[CLEAN] Text: {full_transcript or 'noise/silence'}", flush=True)
 
     return jsonify({
         "alert": alert,
-        "amplitude": amplitude,
-        "spikes": len(history)
+        "text": full_transcript,
+        "matched": matched_words
     }), 200
 
 
