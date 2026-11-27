@@ -5,20 +5,23 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 recognizer = sr.Recognizer()
 
-# Словарь фраз мошенников (казахский + русский, в нижнем регистре)
 FRAUD_KEYWORDS = [
-    # Казахский язык (фразы + ключевые слова/формы из STT)
+    # Казахский
     "құпия код", "құпия сөз", "смс код", "кодты айтыңыз", "код айтыңыз",
     "эцп", "эцқ", "кілтіңіз", "кілт", "банк қызметкері", "қауіпсіздік қызметі",
     "қауіпсіз шот", "шотты бұғаттау", "шотыңыз бұғатталды", "бұғатталды",
     "ақша аудару", "ақша аударыңыз", "несие рәсімдеу", "жеке дерек",
     "карта нөмірі", "жсн", "иин", "ұлттық банк", "код", "смс", "құпия",
     "тез арада", "шұғыл", "айтыңыз", "жіберіңіз",
-    # Русский язык
+    # Русский
     "секретный код", "смс код", "скажите код", "назовите код", "код из смс",
     "сотрудник банка", "безопасный счет", "безопасный счёт", "переведите деньги",
     "оформляют кредит", "номер карты", "эцп", "служба безопасности"
 ]
+
+
+def find_keywords(text: str):
+    return [kw for kw in FRAUD_KEYWORDS if kw in text]
 
 
 @app.route("/", methods=["GET"])
@@ -40,25 +43,35 @@ def check_audio():
         with sr.AudioFile(io.BytesIO(wav_bytes)) as source:
             audio_data = recognizer.record(source)
 
-        # Проверяем распознавание сначала на казахском, затем на русском
-        for lang in ("kk-KZ", "ru-RU"):
+        # 1. Сначала казахский
+        try:
+            text_kk = recognizer.recognize_google(audio_data, language="kk-KZ").lower()
+            if text_kk:
+                recognized_texts.append(f"[kk-KZ] {text_kk}")
+                matched_words.extend(find_keywords(text_kk))
+        except sr.UnknownValueError:
+            pass
+        except sr.RequestError as e:
+            print(f"[STT_ERROR] kk-KZ: {e}", flush=True)
+
+        # 2. Русский вызываем только если совпадений ещё нет
+        if not matched_words:
             try:
-                text = recognizer.recognize_google(audio_data, language=lang).lower()
-                if text:
-                    recognized_texts.append(f"[{lang}] {text}")
-                    for kw in FRAUD_KEYWORDS:
-                        if kw in text and kw not in matched_words:
-                            matched_words.append(kw)
+                text_ru = recognizer.recognize_google(audio_data, language="ru-RU").lower()
+                if text_ru:
+                    recognized_texts.append(f"[ru-RU] {text_ru}")
+                    matched_words.extend(find_keywords(text_ru))
             except sr.UnknownValueError:
-                # Речь не распознана (просто шум/стук) -> игнорируем
                 pass
             except sr.RequestError as e:
-                print(f"[STT_ERROR] {lang}: {e}", flush=True)
+                print(f"[STT_ERROR] ru-RU: {e}", flush=True)
 
     except Exception as e:
         print(f"[WAV_ERROR] {e}", flush=True)
         return jsonify({"alert": False, "error": str(e)}), 200
 
+    # Убираем дубли в найденных словах, сохраняя порядок
+    matched_words = list(dict.fromkeys(matched_words))
     alert = len(matched_words) > 0
     full_transcript = " | ".join(recognized_texts)
 
