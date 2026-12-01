@@ -1,9 +1,15 @@
 import io
+import os
+import threading
+import requests
 import speech_recognition as sr
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 recognizer = sr.Recognizer()
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 FRAUD_KEYWORDS = [
     # Казахский
@@ -22,6 +28,41 @@ FRAUD_KEYWORDS = [
 
 def find_keywords(text: str):
     return [kw for kw in FRAUD_KEYWORDS if kw in text]
+
+
+def _post_telegram_message(message: str) -> None:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[TG_SKIP] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is empty", flush=True)
+        return
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        resp = requests.post(
+            url,
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": message,
+                "parse_mode": "Markdown",
+            },
+            timeout=5,
+        )
+        if resp.status_code != 200:
+            print(f"[TG_ERROR] HTTP {resp.status_code}: {resp.text}", flush=True)
+        else:
+            print("[TG_OK] Alert sent to Telegram", flush=True)
+    except Exception as e:
+        print(f"[TG_EXC] {e}", flush=True)
+
+
+def send_telegram_alert(transcript: str, matched: list[str]) -> None:
+    matched_str = ", ".join(matched) if matched else "не указано"
+    text_str = transcript if transcript else "не разобрано"
+    message = (
+        "🚨 *SAFECALL: ҚАУІПТІ ҚОҢЫРАУ / ТРЕВОГА!*\n"
+        f"🔑 Совпадения: `{matched_str}`\n"
+        f"🗣 Распознано: `{text_str}`"
+    )
+    threading.Thread(target=_post_telegram_message, args=(message,), daemon=True).start()
 
 
 @app.route("/", methods=["GET"])
@@ -77,6 +118,7 @@ def check_audio():
 
     if alert:
         print(f"[FRAUD DETECTED] Text: {full_transcript} | Matched: {matched_words}", flush=True)
+        send_telegram_alert(full_transcript, matched_words)
     else:
         print(f"[CLEAN] Text: {full_transcript or 'noise/silence'}", flush=True)
 
